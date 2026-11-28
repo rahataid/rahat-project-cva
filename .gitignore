@@ -51,3 +51,6 @@ typechain-types/
 #graph
 generated/
 build/
+apps/contracts/lib/
+apps/contracts/out/
+apps/contracts/cache_forge/

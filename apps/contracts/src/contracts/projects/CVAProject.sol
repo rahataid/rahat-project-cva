@@ -4,11 +4,13 @@ pragma solidity 0.8.20;
 
 import "@openzeppelin/contracts/metatx/ERC2771Context.sol";
 import "@openzeppelin/contracts/metatx/ERC2771Forwarder.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import './ICVAProject.sol';
 import '../../libraries/AbstractProject.sol';
+import '../../libraries/AbstractOwner.sol';
 import '../../interfaces/IRahatClaim.sol';
 
-contract CVAProject is AbstractProject, ICVAProject, ERC2771Context {
+contract CVAProject is AbstractProject, AbstractOwner, ICVAProject, ERC2771Context {
   using EnumerableSet for EnumerableSet.AddressSet;
   // #region ***** Events *********//
   event ClaimAssigned(address indexed beneficiary, uint amount);
@@ -42,42 +44,54 @@ contract CVAProject is AbstractProject, ICVAProject, ERC2771Context {
     address _otpServerAddress,
     address _forwarder
   ) AbstractProject(_name) ERC2771Context(address(_forwarder)) {
+    require(_defaultToken != address(0), 'invalid default token');
+    require(_rahatClaim != address(0), 'invalid claim contract');
+    require(_otpServerAddress != address(0), 'invalid otp-server');
     defaultToken = _defaultToken;
     RahatClaim = IRahatClaim(_rahatClaim);
     otpServerAddress = _otpServerAddress;
+    _addOwner(msg.sender);
   }
 
   // #region ***** Beneficiary Function *********//
 
-  function addBeneficiary(address _address) public  {
+  function addBeneficiary(address _address) public OnlyOwner {
+    require(_address != address(0), 'invalid beneficiary');
     _addBeneficiary(_address);
   }
 
   function assignClaims(
     address _address,
     uint _claimAmount
-  ) public{
+  ) public OnlyOwner {
+    require(_address != address(0), 'invalid beneficiary');
     _addBeneficiary(_address);
     _assignClaims(_address, _claimAmount);
   }
 
-  function removeBeneficiary(address _address) public  {
-    _removeBeneficiary(_address);
+  function removeBeneficiary(address _address) public OnlyOwner {
+    require(_address != address(0), 'invalid beneficiary');
     _assignClaims(_address, 0);
+    _removeBeneficiary(_address);
   }
 
   function _assignClaims(address _beneficiary, uint _amount) private {
+    require(_amount <= uint256(type(int256).max), 'amount overflow');
+    uint _origClaimAmt = beneficiaryClaims[_beneficiary];
+    uint _currentTotal = totalClaimsAssgined();
+    uint _newTotal = isBeneficiary(_beneficiary)
+      ? (_currentTotal - _origClaimAmt + _amount)
+      : (_currentTotal + _amount);
+
     require(
-      IERC20(defaultToken).balanceOf(address(this)) >= totalClaimsAssgined() + _amount,
+      IERC20(defaultToken).balanceOf(address(this)) >= _newTotal,
       'not enough tokens'
     );
 
-    uint _origClaimAmt = beneficiaryClaims[_beneficiary];
-
     beneficiaryClaims[_beneficiary] = _amount;
     emit ClaimAssigned(_beneficiary, _amount);
-    int claimDiff = int(_amount - _origClaimAmt);
-    if (claimDiff != 0) emit ClaimAdjusted(_beneficiary, int(_amount - _origClaimAmt));
+    int claimDiff = int256(_amount) - int256(_origClaimAmt);
+    if (claimDiff != 0) emit ClaimAdjusted(_beneficiary, claimDiff);
   }
 
   function totalClaimsAssgined() public view returns (uint _totalClaims) {
@@ -89,14 +103,21 @@ contract CVAProject is AbstractProject, ICVAProject, ERC2771Context {
   // #endregion
 
   // #region ***** Token Functions *********//
-  function acceptToken(address _from, uint256 _amount) public  {
+  function acceptToken(address _from, uint256 _amount) public OnlyOwner {
+    require(_from != address(0), 'invalid sender');
+    require(_amount > 0, 'invalid amount');
     isDonor[_from] = true;
     _acceptToken(defaultToken, _from, _amount);
   }
 
-  function withdrawToken(address _token,address _withdrawAddress) public  {
-    uint _surplus = IERC20(_token).balanceOf(address(this));
-    _withdrawToken(_token, _surplus,_withdrawAddress);
+  function withdrawToken(address _token, address _withdrawAddress) public OnlyOwner {
+    require(_token != address(0), 'invalid token');
+    require(_withdrawAddress != address(0), 'invalid recipient');
+    uint256 balance = IERC20(_token).balanceOf(address(this));
+    uint256 reserved = _token == defaultToken ? totalClaimsAssgined() : 0;
+    require(balance > reserved, 'no surplus tokens');
+    uint256 _surplus = balance - reserved;
+    _withdrawToken(_token, _surplus, _withdrawAddress);
   }
 
   // #region ***** Claim Process *********//
@@ -112,7 +133,9 @@ contract CVAProject is AbstractProject, ICVAProject, ERC2771Context {
     uint _amount,
     address _otpServerAddress
   ) public returns (uint requestId) {
-    require(otpServerAddress != address(0), 'invalid otp-server');
+    require(_benAddress != address(0), 'invalid beneficiary');
+    require(_otpServerAddress != address(0), 'invalid otp-server');
+    require(_amount > 0, 'invalid amount');
     require(beneficiaryClaims[_benAddress] >= _amount, 'not enough balance');
 
     requestId = RahatClaim.createClaim(
@@ -143,7 +166,7 @@ contract CVAProject is AbstractProject, ICVAProject, ERC2771Context {
     address _benAddress,
     address _vendorAddress,
     uint _amount
-  ) public  {
+  ) public {
     require(otpServerAddress == msg.sender, 'unauthorized');
     _transferTokenToClaimer(defaultToken, _benAddress, _vendorAddress, _amount);
   }
@@ -154,16 +177,20 @@ contract CVAProject is AbstractProject, ICVAProject, ERC2771Context {
     address _vendorAddress,
     uint _amount
   ) private {
+    require(_tokenAddress != address(0), 'invalid token');
+    require(_benAddress != address(0), 'invalid beneficiary');
+    require(_vendorAddress != address(0), 'invalid vendor');
+    require(_amount > 0, 'invalid amount');
     require(beneficiaryClaims[_benAddress] >= _amount, 'not enough balace');
     beneficiaryClaims[_benAddress] -= _amount;
-    require(IERC20(_tokenAddress).transfer(_vendorAddress, _amount), 'transfer failed');
+    SafeERC20.safeTransfer(IERC20(_tokenAddress), _vendorAddress, _amount);
     emit ClaimProcessed(_benAddress, _vendorAddress, _tokenAddress, _amount);
   }
 
   // #endregion
 
   // #region ***** Housekeeping *********//
-  function updateOtpServer(address _address) public {
+  function updateOtpServer(address _address) public OnlyOwner {
     require(_address != address(0), 'invalid address');
     require(_address != address(this), 'cannot be contract address');
     require(_address != address(otpServerAddress), 'no change');
@@ -174,7 +201,10 @@ contract CVAProject is AbstractProject, ICVAProject, ERC2771Context {
   // #endregion
 
   function supportsInterface(bytes4 interfaceId) public view virtual override returns (bool) {
-    return interfaceId == IID_RAHAT_PROJECT;
+    return
+      interfaceId == IID_RAHAT_PROJECT ||
+      interfaceId == type(ICVAProject).interfaceId ||
+      interfaceId == type(IERC165).interfaceId;
   }
 
      ///region overrides
